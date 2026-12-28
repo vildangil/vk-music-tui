@@ -21,14 +21,15 @@ type Config struct {
 	EnginePath string `json:"engine_path,omitempty"` // program path for a non-mpv engine
 
 	// Settings screen
-	EQPreset  string      `json:"eq_preset,omitempty"`  // name from ui presets; "" = off
-	EQBands   [10]float64 `json:"eq_bands"`             // custom preset gains, dB
-	Normalize bool        `json:"normalize"`            // level out loud/quiet tracks
-	Autoplay  *bool       `json:"autoplay,omitempty"`   // continue with VK Mix when the queue ends (default on)
-	Accent    string      `json:"accent,omitempty"`     // green (default), blue, cyan, purple, pink, red, orange, yellow, mint, lavender, mono
-	VolStep   int         `json:"vol_step,omitempty"`   // volume step for +/-, default 5
-	Lyrics    bool        `json:"lyrics"`               // lyrics panel open
-	NerdIcons *bool       `json:"nerd_icons,omitempty"` // Nerd Font icons (need a Nerd Font in the terminal)
+	EQPreset   string            `json:"eq_preset,omitempty"`   // name from ui presets; "" = off
+	EQBands    [10]float64       `json:"eq_bands"`              // custom preset gains, dB
+	Normalize  bool              `json:"normalize"`             // level out loud/quiet tracks
+	Autoplay   *bool             `json:"autoplay,omitempty"`    // continue with VK Mix when the queue ends (default on)
+	MixOptions map[string]string `json:"mix_options,omitempty"` // VK Mix settings: category id → option id
+	Accent     string            `json:"accent,omitempty"`      // green (default), blue, cyan, purple, pink, red, orange, yellow, mint, lavender, mono
+	VolStep    int               `json:"vol_step,omitempty"`    // volume step for +/-, default 5
+	Lyrics     bool              `json:"lyrics"`                // lyrics panel open
+	NerdIcons  *bool             `json:"nerd_icons,omitempty"`  // Nerd Font icons (need a Nerd Font in the terminal)
 
 	CacheOn     *bool  `json:"cache,omitempty"`         // keep played tracks on disk (default on)
 	CacheMB     int    `json:"cache_mb,omitempty"`      // cache size limit, default 1024

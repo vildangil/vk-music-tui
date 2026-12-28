@@ -98,14 +98,16 @@ func (e *APIError) IsCaptcha() bool { return e.Code == 14 }
 func (e *APIError) Error() string { return fmt.Sprintf("VK API %d: %s", e.Code, e.Msg) }
 
 type Track struct {
-	ID        int64  `json:"id"`
-	OwnerID   int64  `json:"owner_id"`
-	Artist    string `json:"artist"`
-	Title     string `json:"title"`
-	Duration  int    `json:"duration"`
-	URL       string `json:"url"`
-	AccessKey string `json:"access_key"`
-	Album     *struct {
+	ID             int64  `json:"id"`
+	OwnerID        int64  `json:"owner_id"`
+	Artist         string `json:"artist"`
+	Title          string `json:"title"`
+	Duration       int    `json:"duration"`
+	URL            string `json:"url"`
+	AccessKey      string `json:"access_key"`
+	TrackID        int64  `json:"track_id"`
+	ReleaseAudioID string `json:"release_audio_id"`
+	Album          *struct {
 		Title string `json:"title"`
 	} `json:"album,omitempty"`
 }
@@ -119,6 +121,19 @@ func (t Track) AlbumTitle() string {
 }
 
 func (t Track) Key() string { return fmt.Sprintf("%d_%d", t.OwnerID, t.ID) }
+
+// Identity is stable across VK's representations: a saved track in "Моя
+// музыка" has the user's owner_id, while the same track in Mix/Search has the
+// original community owner_id.
+func (t Track) Identity() string {
+	if t.TrackID != 0 {
+		return "t" + strconv.FormatInt(t.TrackID, 10)
+	}
+	if t.ReleaseAudioID != "" {
+		return "r" + t.ReleaseAudioID
+	}
+	return "k" + t.Key()
+}
 
 // Playable reports whether the track has a usable stream URL.
 func (t Track) Playable() bool {
@@ -277,14 +292,79 @@ func (c *Client) Recommendations(ctx context.Context, offset, count int) ([]Trac
 
 // StreamMix returns the next tracks of the personal endless "VK Mix" stream
 // (same call as the official app / Music-M). more=false starts a fresh stream.
-func (c *Client) StreamMix(ctx context.Context, more bool, count int) ([]Track, int, error) {
+// options is the JSON string produced by MixOptionsParam, or "" for defaults.
+func (c *Client) StreamMix(ctx context.Context, more bool, count int, options string) ([]Track, int, error) {
 	app := "0"
 	if more {
 		app = "1"
 	}
+	p := url.Values{"mix_id": {"common"}, "append": {app}, "count": {strconv.Itoa(count)}}
+	if options != "" {
+		p.Set("options", options)
+	}
 	cc := *c
 	cc.Version = "5.243"
-	return cc.tracks(ctx, "audio.getStreamMixAudios", url.Values{"mix_id": {"common"}, "append": {app}, "count": {strconv.Itoa(count)}})
+	return cc.tracks(ctx, "audio.getStreamMixAudios", p)
+}
+
+// MixOption is one selectable option in a VK Mix settings category.
+type MixOption struct {
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Icon     string `json:"icon,omitempty"`
+	Selected bool   `json:"selected,omitempty"`
+}
+
+// MixCategory is a group of VK Mix tuning options (mood, familiarity, language).
+type MixCategory struct {
+	ID      string      `json:"id"`
+	Title   string      `json:"title"`
+	Type    string      `json:"type"`
+	Options []MixOption `json:"options"`
+}
+
+// MixSettings is the VK Mix tuning dialog returned by audio.getStreamMixSettings.
+type MixSettings struct {
+	Title       string        `json:"title"`
+	Subtitle    string        `json:"subtitle"`
+	MultiSelect bool          `json:"multi_select"`
+	Categories  []MixCategory `json:"mix_categories"`
+}
+
+// StreamMixSettings fetches available VK Mix settings (mood, familiarity, language).
+func (c *Client) StreamMixSettings(ctx context.Context) (MixSettings, error) {
+	cc := *c
+	cc.Version = "5.131"
+	var r struct {
+		Settings MixSettings `json:"settings"`
+	}
+	if err := cc.Call(ctx, "audio.getStreamMixSettings", url.Values{"mix_id": {"common"}}, &r); err != nil {
+		return MixSettings{}, err
+	}
+	return r.Settings, nil
+}
+
+// MixOptionsParam encodes selected VK Mix options for audio.getStreamMixAudios.
+// VK expects a JSON object with a numeric session id and one-element arrays per category.
+func MixOptionsParam(selected map[string]string) string {
+	m := make(map[string]any, len(selected)+1)
+	for cat, opt := range selected {
+		if cat != "" && opt != "" {
+			m[cat] = []string{opt}
+		}
+	}
+	if len(m) == 0 {
+		return ""
+	}
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	var n uint64
+	for _, x := range b {
+		n = n<<8 | uint64(x)
+	}
+	m["id"] = int64(1_000_000_000_000 + n%9_000_000_000_000)
+	raw, _ := json.Marshal(m)
+	return string(raw)
 }
 
 // LyricLine is one time-synced line from VK (times in milliseconds).
@@ -345,10 +425,32 @@ func (c *Client) Resolve(ctx context.Context, t Track) (Track, error) {
 	return res[0], nil
 }
 
-func (c *Client) Add(ctx context.Context, t Track) error {
+func (c *Client) Add(ctx context.Context, t Track) (int64, error) {
 	p := url.Values{"owner_id": {i64(t.OwnerID)}, "audio_id": {i64(t.ID)}}
 	if t.AccessKey != "" {
 		p.Set("access_key", t.AccessKey)
 	}
-	return c.Call(ctx, "audio.add", p, nil)
+	var id int64
+	err := c.Call(ctx, "audio.add", p, &id)
+	return id, err
+}
+
+func (c *Client) Delete(ctx context.Context, t Track) error {
+	p := url.Values{"owner_id": {i64(t.OwnerID)}, "audio_id": {i64(t.ID)}}
+	if t.AccessKey != "" {
+		p.Set("access_key", t.AccessKey)
+	}
+	return c.Call(ctx, "audio.delete", p, nil)
+}
+
+// Dislike marks a track as "not liked" in VK Music.
+func (c *Client) Dislike(ctx context.Context, t Track) error {
+	return c.Call(ctx, "audio.addDislike", url.Values{"audio_ids": {t.Key()}}, nil)
+}
+
+// TrackRecommendations returns a stream of recommendations seeded by one track
+// (VK's "микс по треку").
+func (c *Client) TrackRecommendations(ctx context.Context, seed Track, offset, count int) ([]Track, int, error) {
+	p := url.Values{"target_audio": {seed.Key()}, "offset": {strconv.Itoa(offset)}, "count": {strconv.Itoa(count)}}
+	return c.tracks(ctx, "audio.getRecommendations", p)
 }
