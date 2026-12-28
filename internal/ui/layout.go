@@ -58,6 +58,7 @@ func (m Model) View() string {
 		lines = lines[:m.h]
 	}
 	lines = m.overlayMenu(lines)
+	lines = m.overlayMixSettings(lines)
 	for i, l := range lines {
 		if ansi.StringWidth(l) > m.w {
 			lines[i] = ansi.Truncate(l, m.w, "")
@@ -76,6 +77,8 @@ func clip(s string, h int) string {
 
 type playerLayout struct {
 	prev, play, next [2]int // x ranges [from, to) on line 1
+	add, remove      [2]int
+	dislike, mix     [2]int
 	lyrics           [2]int
 	shuffle, repeat  [2]int
 	volDown, volUp   [2]int
@@ -117,10 +120,21 @@ func (m *Model) layoutPlayer(w int) (playerLayout, playerLabels, string) {
 	L.volDown = [2]int{x, x + 2}
 	x += 2 + sw(lb.vol) + 1
 	L.volUp = [2]int{x - 1, x + 2}
-	// left side: " |◀ ▶  ▶| " — every button is 2 cells
-	L.prev = [2]int{2, 4}
-	L.play = [2]int{5, 7}
-	L.next = [2]int{8, 10}
+	// left side: playback (2 cells), add/remove (1), dislike (2), track mix (4)
+	ic := m.icons()
+	x = 2
+	place := func(s string) [2]int {
+		r := [2]int{x, x + sw(s)}
+		x += sw(s) + 1
+		return r
+	}
+	L.prev = place(ic.prev)
+	L.play = place(ic.play)
+	L.next = place(ic.next)
+	L.add = place("+")
+	L.remove = place("−")
+	L.dislike = place(ic.dislike)
+	L.mix = place("микс")
 	return L, lb, right
 }
 
@@ -133,8 +147,12 @@ func (m Model) viewPlayer(w int) string {
 	if m.playing != nil && !st.Paused {
 		play = ic.pause
 	}
-	buttons := " " + sTitle.Render(ic.prev) + " " + sGreenB.Render(play) + " " + sTitle.Render(ic.next) + "  "
-	btnW := 11
+	plus, minus, bad, mix := sFaint.Render("+"), sFaint.Render("−"), sFaint.Render(ic.dislike), sFaint.Render("микс")
+	if m.playing != nil {
+		plus, minus, bad, mix = sGreenB.Render("+"), sTitle.Render("−"), sErr.Render(ic.dislike), sTitle.Render("микс")
+	}
+	buttons := " " + sTitle.Render(ic.prev) + " " + sGreenB.Render(play) + " " + sTitle.Render(ic.next) + " " + plus + " " + minus + " " + bad + " " + mix + "  "
+	btnW := ansi.StringWidth(" " + ic.prev + " " + play + " " + ic.next + " + − " + ic.dislike + " микс  ")
 
 	title := sDim.Render(fit("Ничего не играет", 16))
 	plainTitle := ""
@@ -178,6 +196,9 @@ func (m Model) viewPlayer(w int) string {
 // ---------- mouse ----------
 
 func (m Model) handleMouse(e tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if m.mixSet != nil {
+		return m, m.mixSettingsMouse(e)
+	}
 	if m.menu != nil {
 		return m, m.menuMouse(e)
 	}
@@ -225,6 +246,14 @@ func (m Model) handleMouse(e tea.MouseMsg) (tea.Model, tea.Cmd) {
 				return m.togglePlay()
 			case in(L.next):
 				return m, m.next(false)
+			case in(L.add):
+				return m, m.addCurrent()
+			case in(L.remove):
+				return m, m.removeCurrent()
+			case in(L.dislike):
+				return m, m.dislikeCurrent()
+			case in(L.mix):
+				return m, m.mixCurrent()
 			case in(L.lyrics):
 				return m, m.toggleLyrics()
 			case in(L.shuffle):
@@ -297,7 +326,7 @@ func (m Model) handleMouse(e tea.MouseMsg) (tea.Model, tea.Cmd) {
 		if wheel != 0 {
 			return m, m.scroll(wheel * 3)
 		}
-		if e.Y == 1 && wheel == 0 && p.hasPlayButtons() {
+		if e.Y == 1 && wheel == 0 && len(m.headerButtons(p)) > 0 {
 			for _, b := range m.headerButtons(p) {
 				if e.X >= b.x[0] && e.X < b.x[1] {
 					return m, m.runHeader(p, b.act)

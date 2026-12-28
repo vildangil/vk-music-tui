@@ -7,6 +7,7 @@ type iconSet struct {
 	prev, play, pause, next string // player buttons, exactly 2 cells each
 	shuffle, repeat, lyrics string // prefixes for the player toggles ("" = text only)
 	volume                  string
+	dislike                 string   // "not liked" button, 2 cells
 	sections                []string // one per sectionNames entry, 2 cells incl. space
 	queue                   string
 	playing                 string // marker in front of the playing track
@@ -14,6 +15,7 @@ type iconSet struct {
 
 var plainIcons = iconSet{
 	prev: "|◄", play: "► ", pause: "||", next: "►|",
+	dislike:  "👎",
 	sections: []string{"", "", "", "", "", "", ""},
 	queue:    "≡ ",
 	playing:  "►",
@@ -29,6 +31,7 @@ var nerdIcons = iconSet{
 	repeat:  " ", // nf-fa-repeat
 	lyrics:  " ", // nf-fa-file_text
 	volume:  " ", // nf-fa-volume_up
+	dislike: " ", // nf-fa-thumbs_down
 	sections: []string{
 		" ", // Моя музыка — nf-fa-music
 		" ", // VK Микс — nf-fa-magic

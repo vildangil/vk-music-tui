@@ -64,6 +64,7 @@ type page struct {
 	myMusic     bool            // the user's own music (saved for offline use)
 	offlineMode bool            // filled from the saved library: no connection
 	autostart   bool            // start playing as soon as the first batch arrives
+	trackMix    bool            // track-seeded recommendations ("микс по треку")
 	retries     int             // consecutive failed loads
 	seen        map[string]bool // de-duplication for the mix stream
 }
@@ -99,6 +100,15 @@ type meMsg struct {
 	err error
 }
 type addedMsg struct {
+	t   vk.Track
+	id  int64
+	err error
+}
+type removedMsg struct {
+	t   vk.Track
+	err error
+}
+type dislikedMsg struct {
 	t   vk.Track
 	err error
 }
@@ -150,12 +160,15 @@ type Model struct {
 
 	cache map[section]*page // loaded sections, kept while switching
 
+	lib map[string]vk.Track // "Моя музыка": stable identity → library representation
+
 	dl        *player.Downloader
 	local     map[string]string // downloaded tracks: key → file
 	offline   map[string]bool   // tracks in the offline library
 	confirmDL *page             // "download all" waits for a second press
 	wantLogin bool              // quit to add an account (see WantLogin)
 	menu      *menu             // open popup menu, if any
+	mixSet    *mixSettings      // VK Mix tuning popup, if open
 
 	waitMix  bool    // queue reached the end of the mix and waits for the next batch
 	dragging bool    // dragging the progress bar knob
@@ -175,6 +188,10 @@ func New(api *vk.Client, pl player.Engine, cfg *config.Config) Model {
 		repeat:  cfg.Repeat % 3,
 		retried: map[string]bool{},
 		me:      vk.User{ID: cfg.UserID},
+		lib:     map[string]vk.Track{},
+	}
+	for _, t := range loadLibrary(cfg.UserID) {
+		m.lib[t.Identity()] = t
 	}
 	m.lastClick = -1
 	m.finder = newFinder(api, cfg.LyricsSrc)
@@ -202,12 +219,34 @@ func (m Model) Init() tea.Cmd {
 
 func (m *Model) mixPage(title string) (*page, tea.Cmd) {
 	api := m.api
+	opts := vk.MixOptionsParam(m.cfg.MixOptions)
 	p, cmd := m.trackPage(title, func(ctx context.Context, off int) ([]vk.Track, int, error) {
-		return api.StreamMix(ctx, off > 0, 20)
+		return api.StreamMix(ctx, off > 0, 20, opts)
 	})
 	p.mix = true
 	p.seen = map[string]bool{}
 	return p, cmd
+}
+
+// mixByTrack rebuilds the queue from VK recommendations seeded by one track.
+func (m *Model) mixByTrack(seed vk.Track) tea.Cmd {
+	api := m.api
+	p, cmd := m.trackPage("Микс по треку", func(ctx context.Context, off int) ([]vk.Track, int, error) {
+		return api.TrackRecommendations(ctx, seed, off, 20)
+	})
+	p.mix = true
+	p.trackMix = true
+	p.autostart = true
+	p.seen = map[string]bool{}
+	m.setStatus("Строю микс по треку: "+seed.Artist+" — "+seed.Title, false)
+	return cmd
+}
+
+func (m *Model) mixCurrent() tea.Cmd {
+	if m.playing == nil {
+		return nil
+	}
+	return m.mixByTrack(*m.playing)
 }
 
 func tick() tea.Cmd { return tickEvery(500 * time.Millisecond) }
@@ -378,6 +417,7 @@ func (m *Model) startQueue(src *page, idx int) tea.Cmd {
 	m.queue = append([]vk.Track(nil), src.tracks...)
 	m.buildOrder(idx)
 	m.errRun = 0
+	m.waitMix = false
 	return m.playCurrent()
 }
 
@@ -620,6 +660,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			p.err = humanErr(msg.err)
 			p.done = true
+			if p.trackMix && p.autostart {
+				p.autostart = false
+				m.setStatus("Не удалось построить микс по треку: "+p.err, true)
+			}
 			if p.length() > 0 {
 				m.setStatus(fmt.Sprintf("Загружено %d из %d: %s", p.length(), p.total, p.err), true)
 			}
@@ -638,9 +682,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			msg.tracks = fresh
 		}
 		p.tracks = append(p.tracks, msg.tracks...)
+		if p.myMusic {
+			for _, t := range msg.tracks {
+				m.lib[t.Identity()] = t
+			}
+		}
 		if p.autostart && len(p.tracks) > 0 {
 			p.autostart = false
 			return m, m.startQueue(p, 0)
+		}
+		if p.trackMix && p.autostart {
+			p.autostart = false
+			m.setStatus("Микс по треку пуст", true)
 		}
 		if p == m.qsrc && len(m.order) == len(m.queue) {
 			// extend the running queue with newly loaded tracks
@@ -655,6 +708,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if p.mix {
+			// track-seeded recommendations are finite: do not top them up forever
+			if p.trackMix && len(msg.tracks) == 0 {
+				p.mix = false
+				p.done = true
+				if p == m.qsrc && m.waitMix {
+					m.waitMix = false
+					if m.opos+1 >= len(m.order) {
+						return m, m.next(true)
+					}
+				}
+			}
 			p.total = len(p.tracks)
 			// the queue was waiting at its end for this batch
 			if p == m.qsrc && m.waitMix && m.opos+1 < len(m.order) {
@@ -669,6 +733,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			p.done = true
 		}
 		if p.myMusic && p.done {
+			lib := make(map[string]vk.Track, len(p.tracks))
+			for _, t := range p.tracks {
+				lib[t.Identity()] = t
+			}
+			m.lib = lib
 			saveLibrary(m.cfg.UserID, p.tracks)
 			m.syncOffline(p)
 		}
@@ -710,7 +779,52 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.setStatus("Не удалось добавить: "+humanErr(msg.err), true)
 		} else {
+			lt := vk.Track{OwnerID: m.userID(), ID: msg.id, TrackID: msg.t.TrackID, ReleaseAudioID: msg.t.ReleaseAudioID,
+				Artist: msg.t.Artist, Title: msg.t.Title, Duration: msg.t.Duration}
+			if lt.ID == 0 {
+				lt = msg.t
+			}
+			m.lib[msg.t.Identity()] = lt
+			m.addToMyMusicCache(lt)
 			m.setStatus("Добавлено в «Моя музыка»: "+msg.t.Artist+" — "+msg.t.Title, false)
+		}
+		return m, nil
+
+	case removedMsg:
+		if msg.err != nil {
+			m.setStatus("Не удалось удалить из «Моя музыка»: "+humanErr(msg.err), true)
+		} else {
+			delete(m.lib, msg.t.Identity())
+			m.removeFromMyMusicCache(msg.t)
+			m.setStatus("Удалено из «Моя музыка»: "+msg.t.Artist+" — "+msg.t.Title, false)
+		}
+		return m, nil
+
+	case dislikedMsg:
+		if msg.err != nil {
+			m.setStatus("Не удалось отметить «не нравится»: "+humanErr(msg.err), true)
+		} else {
+			m.setStatus("Отмечено «не нравится»: "+msg.t.Artist+" — "+msg.t.Title, false)
+		}
+		return m, nil
+
+	case mixSettingsMsg:
+		ms := m.mixSet
+		if ms == nil {
+			return m, nil
+		}
+		ms.loading = false
+		if msg.err != nil {
+			ms.err = humanErr(msg.err)
+			return m, nil
+		}
+		ms.title = strings.TrimSpace(msg.set.Title)
+		if ms.title == "" {
+			ms.title = "Настроить VK Микс"
+		}
+		ms.cats = visibleMixCategories(msg.set.Categories)
+		if len(ms.cats) == 0 {
+			ms.err = "VK не вернул доступные настройки"
 		}
 		return m, nil
 
@@ -729,6 +843,111 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleMouse(msg)
 	}
 	return m, nil
+}
+
+func (m *Model) userID() int64 {
+	if m.me.ID != 0 {
+		return m.me.ID
+	}
+	return m.cfg.UserID
+}
+
+// libraryTrack returns the library copy of t (owner_id = current user), which
+// audio.delete/audio.addDislike need even when t came from Mix/Search.
+func (m *Model) libraryTrack(t vk.Track) (vk.Track, bool) {
+	lt, ok := m.lib[t.Identity()]
+	return lt, ok
+}
+
+func (m *Model) addToMyMusicCache(t vk.Track) {
+	p := m.cache[secMy]
+	if p == nil || p.offlineMode || !p.done {
+		return
+	}
+	for _, x := range p.tracks {
+		if x.Identity() == t.Identity() {
+			return
+		}
+	}
+	p.tracks = append(p.tracks, t)
+	p.total++
+	saveLibrary(m.cfg.UserID, p.tracks)
+}
+
+func (m *Model) removeFromMyMusicCache(t vk.Track) {
+	p := m.cache[secMy]
+	if p == nil || p.offlineMode {
+		return
+	}
+	id := t.Identity()
+	for i, x := range p.tracks {
+		if x.Identity() != id {
+			continue
+		}
+		p.tracks = append(p.tracks[:i], p.tracks[i+1:]...)
+		if p.total > 0 {
+			p.total--
+		}
+		if p.cursor >= len(p.tracks) {
+			p.cursor = max(0, len(p.tracks)-1)
+		}
+		if p.done {
+			saveLibrary(m.cfg.UserID, p.tracks)
+		}
+		return
+	}
+}
+
+// addCurrent adds the playing track to "Моя музыка" (the + button in the player).
+func (m *Model) addCurrent() tea.Cmd {
+	if m.playing == nil {
+		return nil
+	}
+	t := *m.playing
+	api := m.api
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		id, err := api.Add(ctx, t)
+		return addedMsg{t: t, id: id, err: err}
+	}
+}
+
+// removeCurrent removes the playing track from "Моя музыка" (the − button).
+func (m *Model) removeCurrent() tea.Cmd {
+	if m.playing == nil {
+		return nil
+	}
+	original := *m.playing
+	lt, ok := m.libraryTrack(original)
+	if !ok {
+		m.setStatus("Трека нет в «Моя музыка»: "+original.Artist+" — "+original.Title, true)
+		return nil
+	}
+	api := m.api
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return removedMsg{t: original, err: api.Delete(ctx, lt)}
+	}
+}
+
+// dislikeCurrent marks the playing track as "not liked" (the 👎 button).
+func (m *Model) dislikeCurrent() tea.Cmd {
+	if m.playing == nil {
+		return nil
+	}
+	original := *m.playing
+	t := original
+	if lt, ok := m.libraryTrack(original); ok && lt.ID != 0 {
+		t = lt
+	}
+	api := m.api
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return dislikedMsg{t: original, err: api.Dislike(ctx, t)}
+	}
 }
 
 func (m *Model) skipOnError() tea.Cmd {
@@ -862,6 +1081,9 @@ func (m Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if key == "ctrl+c" {
 		return m, tea.Quit
 	}
+	if m.mixSet != nil {
+		return m, m.mixSettingsKey(latinKey(key))
+	}
 	if m.menu != nil {
 		return m, m.menuKey(latinKey(key))
 	}
@@ -976,6 +1198,8 @@ func (m Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.toggleLyrics()
 	case "c":
 		return m, m.jumpToPlaying()
+	case "m":
+		return m, m.openMixSettings()
 	}
 
 	if m.focus == focSide {
@@ -1027,7 +1251,8 @@ func (m Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, func() tea.Msg {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				return addedMsg{t: t, err: api.Add(ctx, t)}
+				id, err := api.Add(ctx, t)
+				return addedMsg{t: t, id: id, err: err}
 			}
 		}
 	}
@@ -1169,11 +1394,11 @@ func (m Model) viewMainRaw(w, h int) string {
 		return b.String()
 	}
 
-	numW, timeW := 6, 7
-	rest := w - numW - timeW
+	numW, libW, timeW := 6, 4, 7
+	rest := w - numW - libW - timeW
 	titleW := rest * 55 / 100
 	artW := rest - titleW
-	b.WriteString(sFaint.Render(fit("    #", numW)+fit("Название", titleW)+fit("Исполнитель", artW)+fit("  Время", timeW)) + "\n")
+	b.WriteString(sFaint.Render(fit("    #", numW)+fit("Название", titleW)+fit("Исполнитель", artW)+fit(" Моя", libW)+fit("  Время", timeW)) + "\n")
 	playingKey := ""
 	if m.playing != nil {
 		playingKey = m.playing.Key()
@@ -1192,16 +1417,32 @@ func (m Model) viewMainRaw(w, h int) string {
 			mark = "↓" // downloaded: plays offline
 		}
 		du := fit(fmt.Sprintf("%s%6s", mark, fmtDur(float64(t.Duration))), timeW)
+		libKnown := p.myMusic
+		if !libKnown {
+			if mp := m.cache[secMy]; mp != nil && mp.done && !mp.offlineMode {
+				libKnown = true
+			}
+		}
+		libMark := " ?  "
+		if libKnown {
+			libMark = " ·  "
+			if p.myMusic {
+				libMark = " ✓  "
+			} else if _, ok := m.lib[t.Identity()]; ok {
+				libMark = " ✓  "
+			}
+		}
+		after := ar + libMark + du
 		sel := i == p.cursor && m.focus == focList
 		switch {
 		case sel:
-			b.WriteString(sSel.Render(num+tt) + sSelDim.Render(ar+du))
+			b.WriteString(sSel.Render(num+tt) + sSelDim.Render(after))
 		case isPlaying:
-			b.WriteString(sGreenB.Render(num+tt) + sGreen.Render(ar+du))
+			b.WriteString(sGreenB.Render(num+tt) + sGreen.Render(after))
 		case t.URL == "":
-			b.WriteString(sFaint.Render(num + tt + ar + du))
+			b.WriteString(sFaint.Render(num + tt + after))
 		default:
-			b.WriteString(sFaint.Render(num) + sTitle.UnsetBold().Render(tt) + sDim.Render(ar+du))
+			b.WriteString(sFaint.Render(num) + sTitle.UnsetBold().Render(tt) + sDim.Render(after))
 		}
 		b.WriteString("\n")
 	}
@@ -1219,7 +1460,7 @@ func (m Model) viewHelp() string {
 	keys := [][2]string{
 		{"enter", "играть"}, {"space", "пауза"}, {"n/p", "трек"}, {"←/→", "±5с"},
 		{"+/-", "громк."}, {"s", "shuffle"}, {"r", "repeat"}, {"/", "поиск"},
-		{"t", "текст"}, {"o", "очередь"}, {"S", "перемешать всё"}, {"d", "скачать"}, {"a", "в мою музыку"}, {"tab", "панель"}, {"q", "выход"},
+		{"t", "текст"}, {"m", "микс"}, {"o", "очередь"}, {"S", "перемешать всё"}, {"d", "скачать"}, {"a", "в мою музыку"}, {"tab", "панель"}, {"q", "выход"},
 	}
 	var parts []string
 	width := 1

@@ -9,9 +9,10 @@ import (
 )
 
 const (
-	btnPlayAll = "► Играть"
-	btnShuffle = "Перемешать"
-	btnRefresh = "Обновить"
+	btnPlayAll     = "► Играть"
+	btnShuffle     = "Перемешать"
+	btnRefresh     = "Обновить"
+	btnMixSettings = "Настроить"
 )
 
 type headerAction int
@@ -21,6 +22,7 @@ const (
 	actShuffle
 	actRefresh
 	actOffline
+	actMixSettings
 )
 
 type headerButton struct {
@@ -36,21 +38,29 @@ func (p *page) hasPlayButtons() bool {
 
 // headerButtons lists the header buttons of a page with their screen positions.
 func (m *Model) headerButtons(p *page) []headerButton {
-	if !p.hasPlayButtons() {
+	if p == nil || p.isLists || p.settings || p.queue {
 		return nil
 	}
 	var bs []headerButton
-	if p.mix {
-		bs = []headerButton{{label: btnPlayAll, act: actPlay}, {label: btnRefresh, act: actRefresh}}
-	} else {
-		bs = []headerButton{{label: btnPlayAll, act: actPlay}, {label: btnShuffle, act: actShuffle}}
+	if p.length() > 0 {
+		if p.mix {
+			bs = []headerButton{{label: btnPlayAll, act: actPlay}, {label: btnRefresh, act: actRefresh}}
+		} else {
+			bs = []headerButton{{label: btnPlayAll, act: actPlay}, {label: btnShuffle, act: actShuffle}}
+		}
 	}
-	if p.myMusic && !p.offlineMode {
+	if p.mix {
+		bs = append(bs, headerButton{label: btnMixSettings, act: actMixSettings})
+	}
+	if p.myMusic && !p.offlineMode && p.length() > 0 {
 		lbl := "↓ Сохранить офлайн"
 		if m.cfg.OfflineAll {
 			lbl = fmt.Sprintf("↓ Офлайн %d/%d", m.offlineCount(p), p.length())
 		}
 		bs = append(bs, headerButton{label: lbl, act: actOffline})
+	}
+	if len(bs) == 0 {
+		return nil
 	}
 	// keep only the buttons that fit between the title and the counter
 	inner := m.listW() - 2
@@ -80,6 +90,8 @@ func (m *Model) runHeader(p *page, a headerAction) tea.Cmd {
 		return m.reloadSection()
 	case actOffline:
 		m.toggleOfflineAll()
+	case actMixSettings:
+		return m.openMixSettings()
 	}
 	return nil
 }
